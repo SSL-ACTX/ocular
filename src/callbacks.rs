@@ -1,16 +1,16 @@
 // callbacks.rs
 use crate::model::TraceEvent;
 use crate::state::{
-    clear_exclude_patterns, clear_include_patterns, get_ts, init_tsc_calibration,
-    is_perfetto_enabled, set_exclude_patterns, set_include_patterns, set_perfetto_enabled,
-    DEINSTRUMENT_THRESHOLD, EVENT_QUEUE, FREE_QUEUE, IS_PRECISE, IS_RUNNING, WORKER_THREAD,
+    clear_exclude_patterns, clear_include_patterns, init_tsc_calibration, set_exclude_patterns,
+    set_include_patterns, set_perfetto_enabled, DEINSTRUMENT_THRESHOLD, EVENT_QUEUE, FREE_QUEUE,
+    IS_PRECISE, IS_RUNNING, WORKER_THREAD,
 };
 use crate::telemetry::telemetry_worker;
 use colored::Colorize;
 use crossbeam_queue::ArrayQueue;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyCode};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
@@ -25,6 +25,10 @@ thread_local! {
     static SEEN_CODE_PTRS: RefCell<HashSet<usize>> = RefCell::new(HashSet::new());
     static HOT_OFFSETS: RefCell<HashMap<(usize, i32), u32>> = RefCell::new(HashMap::new());
     static CODE_FILTER: RefCell<CodeFilter> = RefCell::new(CodeFilter::new());
+
+    // Direct-mapped cache for the last checked code_ptr to bypass the filter lookup.
+    static LAST_CODE_PTR: Cell<usize> = const { Cell::new(0) };
+    static LAST_ALLOWED: Cell<bool> = const { Cell::new(false) };
 }
 
 struct CodeFilter {
@@ -35,7 +39,7 @@ struct CodeFilter {
 
 impl CodeFilter {
     fn new() -> Self {
-        let cap = 1 << 13; // 8192 entries
+        let cap = 1 << 14; // 16384 entries
         Self {
             keys: vec![0; cap].into_boxed_slice(),
             values: vec![0; cap].into_boxed_slice(),
@@ -52,6 +56,7 @@ impl CodeFilter {
     #[inline(always)]
     fn get(&self, code_ptr: usize) -> Option<bool> {
         let mut idx = Self::hash(code_ptr) & self.mask;
+        let mut probes = 0;
         loop {
             let v = self.values[idx];
             if v == 0 {
@@ -61,12 +66,17 @@ impl CodeFilter {
                 return Some(v == 2);
             }
             idx = (idx + 1) & self.mask;
+            probes += 1;
+            if probes > 64 {
+                return None;
+            }
         }
     }
 
     #[inline(always)]
     fn insert(&mut self, code_ptr: usize, allowed: bool) {
         let mut idx = Self::hash(code_ptr) & self.mask;
+        let mut probes = 0;
         loop {
             if self.values[idx] == 0 || self.keys[idx] == code_ptr {
                 self.keys[idx] = code_ptr;
@@ -74,31 +84,35 @@ impl CodeFilter {
                 return;
             }
             idx = (idx + 1) & self.mask;
+            probes += 1;
+            if probes > 64 {
+                // If we hit too many collisions, just force-overwrite the hashed slot
+                let force_idx = Self::hash(code_ptr) & self.mask;
+                self.keys[force_idx] = code_ptr;
+                self.values[force_idx] = if allowed { 2 } else { 1 };
+                return;
+            }
         }
     }
 }
 
 fn resolve_code_filter(code_ptr: usize, filename: &str, func_name: &str) -> bool {
-    let (include_ok, exclude_blocked) = if let Some(result) =
-        crate::state::with_pattern_set(|pattern_set| {
-            let include_ok = pattern_set.include.is_empty()
-                || pattern_set
-                    .include
-                    .iter()
-                    .any(|pat| filename.contains(pat) || func_name.contains(pat));
+    let (include_ok, exclude_blocked) = crate::state::with_pattern_set(|pattern_set| {
+        let include_ok = pattern_set.include.is_empty()
+            || pattern_set
+                .include
+                .iter()
+                .any(|pat| filename.contains(pat) || func_name.contains(pat));
 
-            let exclude_blocked = !pattern_set.exclude.is_empty()
-                && pattern_set
-                    .exclude
-                    .iter()
-                    .any(|pat| filename.contains(pat) || func_name.contains(pat));
+        let exclude_blocked = !pattern_set.exclude.is_empty()
+            && pattern_set
+                .exclude
+                .iter()
+                .any(|pat| filename.contains(pat) || func_name.contains(pat));
 
-            (include_ok, exclude_blocked)
-        }) {
-        result
-    } else {
-        (true, false)
-    };
+        (include_ok, exclude_blocked)
+    })
+    .unwrap_or((true, false));
 
     let allowed = include_ok && !exclude_blocked;
     CODE_FILTER.with(|filter| {
@@ -109,7 +123,18 @@ fn resolve_code_filter(code_ptr: usize, filename: &str, func_name: &str) -> bool
 }
 
 fn code_ptr_allowed(code_ptr: usize) -> Option<bool> {
-    CODE_FILTER.with(|filter| filter.borrow().get(code_ptr))
+    LAST_CODE_PTR.with(|last_ptr| {
+        if last_ptr.get() == code_ptr {
+            return Some(LAST_ALLOWED.get());
+        }
+
+        let result = CODE_FILTER.with(|filter| filter.borrow().get(code_ptr));
+        if let Some(allowed) = result {
+            last_ptr.set(code_ptr);
+            LAST_ALLOWED.set(allowed);
+        }
+        result
+    })
 }
 
 #[inline(always)]
@@ -156,7 +181,7 @@ pub fn instruction_callback(
     };
 
     if !trace_allowed {
-        return py.None().into();
+        return py.None();
     }
 
     enqueue_event(TraceEvent::Instruction {
@@ -182,13 +207,12 @@ pub fn instruction_callback(
             return disable_obj.clone_ref(py);
         }
     }
-    py.None().into()
+    py.None()
 }
 
 #[pyfunction]
 #[pyo3(signature = (code, instruction_offset))]
 pub fn py_start_callback(code: &Bound<'_, PyCode>, instruction_offset: i32) {
-    let ts = if is_perfetto_enabled() { get_ts() } else { 0 };
     let code_ptr = code.as_ptr() as usize;
 
     // Determine whether this code pointer should be traced.
@@ -224,7 +248,6 @@ pub fn py_start_callback(code: &Bound<'_, PyCode>, instruction_offset: i32) {
         code: code_opt,
         code_ptr,
         lasti: instruction_offset,
-        ts,
         tsc: crate::state::read_tsc(),
     });
 }
@@ -237,7 +260,6 @@ pub fn jump_callback(
     instruction_offset: i32,
     destination_offset: i32,
 ) -> Py<PyAny> {
-    let ts = if is_perfetto_enabled() { get_ts() } else { 0 };
     let code_ptr = code.as_ptr() as usize;
 
     let trace_allowed = match code_ptr_allowed(code_ptr) {
@@ -256,14 +278,13 @@ pub fn jump_callback(
     };
 
     if !trace_allowed {
-        return py.None().into();
+        return py.None();
     }
 
     enqueue_event(TraceEvent::Jump {
         code_ptr,
         from_lasti: instruction_offset,
         to_lasti: destination_offset,
-        ts,
         tsc: crate::state::read_tsc(),
     });
 
@@ -284,7 +305,7 @@ pub fn jump_callback(
             return disable_obj.clone_ref(py);
         }
     }
-    py.None().into()
+    py.None()
 }
 
 #[pyfunction]
@@ -317,10 +338,8 @@ pub fn py_return_callback(
         return;
     }
 
-    let ts = if is_perfetto_enabled() { get_ts() } else { 0 };
     enqueue_event(TraceEvent::PyReturn {
         code_ptr,
-        ts,
         tsc: crate::state::read_tsc(),
     });
 }
@@ -481,10 +500,7 @@ pub fn stop_tracing(py: Python) -> PyResult<()> {
         let mut batch = batch_ref.borrow_mut();
         if !batch.is_empty() {
             if let Some(queue) = EVENT_QUEUE.get() {
-                let new_batch = FREE_QUEUE
-                    .get()
-                    .and_then(|q| q.pop())
-                    .unwrap_or_else(Vec::new);
+                let new_batch = FREE_QUEUE.get().and_then(|q| q.pop()).unwrap_or_default();
                 let final_batch = std::mem::replace(&mut *batch, new_batch);
                 let _ = queue.push(final_batch);
             }

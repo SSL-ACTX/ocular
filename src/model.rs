@@ -11,7 +11,6 @@ pub enum TraceEvent {
         code: Option<Py<PyCode>>,
         code_ptr: usize,
         lasti: i32,
-        ts: u64,
         tsc: u64,
     },
     Instruction {
@@ -23,12 +22,10 @@ pub enum TraceEvent {
         code_ptr: usize,
         from_lasti: i32,
         to_lasti: i32,
-        ts: u64,
         tsc: u64,
     },
     PyReturn {
         code_ptr: usize,
-        ts: u64,
         tsc: u64,
     },
 }

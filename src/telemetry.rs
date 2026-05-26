@@ -1,14 +1,15 @@
 // telemetry.rs
 use crate::model::{CodeMeta, PerfettoEvent, TraceEvent, TraceStats};
 use crate::state::{
-    get_exclude_patterns, get_include_patterns, is_perfetto_enabled, DEINSTRUMENT_THRESHOLD,
-    EVENT_QUEUE, FREE_QUEUE, IS_PRECISE, IS_RUNNING,
+    get_exclude_patterns, get_include_patterns, get_ts_from_tsc, is_perfetto_enabled,
+    DEINSTRUMENT_THRESHOLD, EVENT_QUEUE, FREE_QUEUE, IS_PRECISE, IS_RUNNING,
 };
 use colored::Colorize;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
 const HOT_TRACE_EXPORT: bool = false;
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -26,7 +27,8 @@ pub fn telemetry_worker() {
     let mut code_hot_hits: HashMap<usize, u64> = HashMap::new();
     let mut call_stack: Vec<(usize, i32, u64)> = Vec::with_capacity(64);
 
-    let mut current_trace: Vec<(usize, i32, u64)> = Vec::with_capacity(256);
+    let mut current_trace_keys: Vec<(usize, i32)> = Vec::with_capacity(256);
+    let mut current_trace_tscs: Vec<u64> = Vec::with_capacity(256);
     let mut current_trace_cycles: u64 = 0;
 
     let mut hot_traces: HashMap<Vec<(usize, i32)>, TraceStats> = HashMap::new();
@@ -41,15 +43,11 @@ pub fn telemetry_worker() {
                     TraceEvent::PyStart {
                         code,
                         code_ptr,
-                        ts,
                         lasti,
                         tsc,
                     } => {
-                        #[cfg(not(feature = "perfetto"))]
-                        let _ = ts;
-
-                        if let Some(code_obj) = code {
-                            if !code_registry.contains_key(&code_ptr) {
+                        if let Entry::Vacant(e) = code_registry.entry(code_ptr) {
+                            if let Some(code_obj) = code {
                                 Python::attach(|py| {
                                     let bound_code = code_obj.bind(py);
 
@@ -71,49 +69,47 @@ pub fn telemetry_worker() {
                                             Some(&kwargs),
                                         ) {
                                             if let Ok(iter) = instructions.try_iter() {
-                                                for inst in iter {
-                                                    if let Ok(inst) = inst {
-                                                        let offset = inst
-                                                            .getattr("offset")
-                                                            .ok()
-                                                            .and_then(|o| o.extract::<i32>().ok());
-                                                        let opname =
-                                                            inst.getattr("opname").ok().and_then(
-                                                                |o| o.extract::<String>().ok(),
-                                                            );
-                                                        let arg = inst
-                                                            .getattr("arg")
-                                                            .ok()
-                                                            .and_then(|o| o.extract::<i32>().ok());
-                                                        let argrepr =
-                                                            inst.getattr("argrepr").ok().and_then(
-                                                                |o| o.extract::<String>().ok(),
-                                                            );
-                                                        let starts_line = inst
-                                                            .getattr("starts_line")
-                                                            .ok()
-                                                            .and_then(|o| o.extract::<i32>().ok());
-                                                        let is_jump_target = inst
-                                                            .getattr("is_jump_target")
-                                                            .ok()
-                                                            .and_then(|o| o.extract::<bool>().ok())
-                                                            .unwrap_or(false);
+                                                for inst in iter.flatten() {
+                                                    let offset = inst
+                                                        .getattr("offset")
+                                                        .ok()
+                                                        .and_then(|o| o.extract::<i32>().ok());
+                                                    let opname = inst
+                                                        .getattr("opname")
+                                                        .ok()
+                                                        .and_then(|o| o.extract::<String>().ok());
+                                                    let arg = inst
+                                                        .getattr("arg")
+                                                        .ok()
+                                                        .and_then(|o| o.extract::<i32>().ok());
+                                                    let argrepr = inst
+                                                        .getattr("argrepr")
+                                                        .ok()
+                                                        .and_then(|o| o.extract::<String>().ok());
+                                                    let starts_line = inst
+                                                        .getattr("starts_line")
+                                                        .ok()
+                                                        .and_then(|o| o.extract::<i32>().ok());
+                                                    let is_jump_target = inst
+                                                        .getattr("is_jump_target")
+                                                        .ok()
+                                                        .and_then(|o| o.extract::<bool>().ok())
+                                                        .unwrap_or(false);
 
-                                                        if let (Some(off), Some(name)) =
-                                                            (offset, opname)
-                                                        {
-                                                            base_opcodes.insert(
-                                                                off,
-                                                                crate::model::InstMeta {
-                                                                    opname: name,
-                                                                    arg,
-                                                                    argrepr,
-                                                                    starts_line,
-                                                                    is_jump_target,
-                                                                },
-                                                            );
-                                                            valid_offsets.push(off);
-                                                        }
+                                                    if let (Some(off), Some(name)) =
+                                                        (offset, opname)
+                                                    {
+                                                        base_opcodes.insert(
+                                                            off,
+                                                            crate::model::InstMeta {
+                                                                opname: name,
+                                                                arg,
+                                                                argrepr,
+                                                                starts_line,
+                                                                is_jump_target,
+                                                            },
+                                                        );
+                                                        valid_offsets.push(off);
                                                     }
                                                 }
                                             }
@@ -130,17 +126,14 @@ pub fn telemetry_worker() {
                                         .and_then(|f| f.extract::<i32>())
                                         .unwrap_or(-1);
 
-                                    code_registry.insert(
-                                        code_ptr,
-                                        CodeMeta {
-                                            name: func_name,
-                                            code_obj: code_obj.clone_ref(py),
-                                            base_opcodes,
-                                            valid_offsets,
-                                            filename: filename.clone(),
-                                            firstlineno,
-                                        },
-                                    );
+                                    e.insert(CodeMeta {
+                                        name: func_name,
+                                        code_obj: code_obj.clone_ref(py),
+                                        base_opcodes,
+                                        valid_offsets,
+                                        filename,
+                                        firstlineno,
+                                    });
                                 });
                             }
                         }
@@ -159,7 +152,7 @@ pub fn telemetry_worker() {
                                 name,
                                 cat: "function".to_string(),
                                 ph: "B".to_string(),
-                                ts,
+                                ts: get_ts_from_tsc(tsc),
                                 pid: 1,
                                 tid: 1,
                                 args: Some(event_args),
@@ -171,17 +164,15 @@ pub fn telemetry_worker() {
                         lasti,
                         tsc,
                     } => {
-                        current_trace.push((code_ptr, lasti, tsc));
+                        current_trace_keys.push((code_ptr, lasti));
+                        current_trace_tscs.push(tsc);
                     }
                     TraceEvent::Jump {
                         code_ptr,
                         from_lasti,
                         to_lasti,
-                        ts,
                         tsc,
                     } => {
-                        #[cfg(not(feature = "perfetto"))]
-                        let _ = ts;
                         if let Some(top) = call_stack.last_mut() {
                             if top.0 == code_ptr {
                                 let start_pc = top.1;
@@ -191,9 +182,22 @@ pub fn telemetry_worker() {
 
                                 if !is_precise {
                                     if let Some(meta) = code_registry.get(&code_ptr) {
-                                        for &offset in &meta.valid_offsets {
-                                            if offset >= start_pc && offset <= from_lasti {
-                                                current_trace.push((code_ptr, offset, 0));
+                                        let start_idx = meta
+                                            .valid_offsets
+                                            .binary_search(&start_pc)
+                                            .unwrap_or_else(|i| i);
+                                        let end_idx = meta
+                                            .valid_offsets
+                                            .binary_search(&from_lasti)
+                                            .unwrap_or_else(|i| i);
+
+                                        for i in start_idx..=end_idx {
+                                            if i < meta.valid_offsets.len() {
+                                                let offset = meta.valid_offsets[i];
+                                                if offset >= start_pc && offset <= from_lasti {
+                                                    current_trace_keys.push((code_ptr, offset));
+                                                    current_trace_tscs.push(0);
+                                                }
                                             }
                                         }
                                     }
@@ -205,46 +209,50 @@ pub fn telemetry_worker() {
                                 top.1 = to_lasti;
                                 top.2 = tsc;
 
-                                if to_lasti < from_lasti && !current_trace.is_empty() {
-                                    let trace_key: Vec<(usize, i32)> =
-                                        current_trace.iter().map(|&(c, l, _)| (c, l)).collect();
-                                    let len = current_trace.len();
+                                if to_lasti < from_lasti && !current_trace_keys.is_empty() {
+                                    let len = current_trace_keys.len();
 
-                                    let stats =
-                                        hot_traces.entry(trace_key).or_insert_with(|| TraceStats {
-                                            hits: 0,
-                                            cycles: vec![0; len],
-                                        });
-                                    stats.hits += 1;
-
-                                    let mut total_trace_cycles: u64 = 0;
-
-                                    if !is_precise {
-                                        let avg = if len > 0 {
-                                            current_trace_cycles / len as u64
+                                    if let Some(stats) = hot_traces.get_mut(&current_trace_keys) {
+                                        stats.hits += 1;
+                                        if is_precise {
+                                            for i in 0..len {
+                                                let current_tsc = current_trace_tscs[i];
+                                                let next_tsc = if i + 1 < len {
+                                                    current_trace_tscs[i + 1]
+                                                } else {
+                                                    tsc
+                                                };
+                                                stats.cycles[i] +=
+                                                    next_tsc.saturating_sub(current_tsc);
+                                            }
                                         } else {
-                                            0
-                                        };
-                                        for i in 0..len {
-                                            stats.cycles[i] += avg;
-                                            if is_perfetto_enabled() {
-                                                total_trace_cycles += avg;
+                                            let avg = current_trace_cycles / len as u64;
+                                            for cycle in stats.cycles.iter_mut().take(len) {
+                                                *cycle += avg;
                                             }
                                         }
                                     } else {
-                                        for i in 0..len {
-                                            let current_tsc = current_trace[i].2;
-                                            let next_tsc = if i + 1 < len {
-                                                current_trace[i + 1].2
-                                            } else {
-                                                tsc
-                                            };
-                                            let delta = next_tsc.saturating_sub(current_tsc);
-                                            stats.cycles[i] += delta;
-                                            if is_perfetto_enabled() {
-                                                total_trace_cycles += delta;
+                                        let mut cycles = vec![0; len];
+                                        if is_precise {
+                                            for i in 0..len {
+                                                let current_tsc = current_trace_tscs[i];
+                                                let next_tsc = if i + 1 < len {
+                                                    current_trace_tscs[i + 1]
+                                                } else {
+                                                    tsc
+                                                };
+                                                cycles[i] = next_tsc.saturating_sub(current_tsc);
+                                            }
+                                        } else {
+                                            let avg = current_trace_cycles / len as u64;
+                                            for cycle in cycles.iter_mut().take(len) {
+                                                *cycle = avg;
                                             }
                                         }
+                                        hot_traces.insert(
+                                            current_trace_keys.clone(),
+                                            TraceStats { hits: 1, cycles },
+                                        );
                                     }
 
                                     *code_hot_hits.entry(code_ptr).or_insert(0) += 1;
@@ -256,37 +264,27 @@ pub fn telemetry_worker() {
                                             .unwrap_or_else(|| "unknown".to_string());
                                         let mut args = HashMap::new();
                                         args.insert("uOps".to_string(), len.to_string());
-                                        args.insert(
-                                            "Hardware Cycles".to_string(),
-                                            total_trace_cycles.to_string(),
-                                        );
                                         args.insert("code_ptr".to_string(), code_ptr.to_string());
 
                                         perfetto_events.push(PerfettoEvent {
                                             name: format!("{} (Loop)", name),
                                             cat: "loop".to_string(),
                                             ph: "i".to_string(),
-                                            ts,
+                                            ts: get_ts_from_tsc(tsc),
                                             pid: 1,
                                             tid: 1,
                                             args: Some(args),
                                         });
                                     }
 
-                                    current_trace.clear();
+                                    current_trace_keys.clear();
+                                    current_trace_tscs.clear();
                                     current_trace_cycles = 0;
                                 }
                             }
                         }
                     }
-                    TraceEvent::PyReturn {
-                        code_ptr,
-                        ts,
-                        tsc: _,
-                    } => {
-                        #[cfg(not(feature = "perfetto"))]
-                        let _ = ts;
-
+                    TraceEvent::PyReturn { code_ptr, tsc } => {
                         if let Some((top_code_ptr, _, _)) = call_stack.last() {
                             if *top_code_ptr == code_ptr {
                                 call_stack.pop();
@@ -301,7 +299,8 @@ pub fn telemetry_worker() {
                             }
                         }
 
-                        current_trace.clear();
+                        current_trace_keys.clear();
+                        current_trace_tscs.clear();
                         current_trace_cycles = 0;
 
                         if is_perfetto_enabled() {
@@ -316,7 +315,7 @@ pub fn telemetry_worker() {
                                 name,
                                 cat: "function".to_string(),
                                 ph: "E".to_string(),
-                                ts,
+                                ts: get_ts_from_tsc(tsc),
                                 pid: 1,
                                 tid: 1,
                                 args: Some(event_args),
@@ -504,24 +503,24 @@ pub fn telemetry_worker() {
                 .get(&c_ptr)
                 .map(|m| format!("{} ({}:{})", m.name, m.filename, m.firstlineno))
                 .unwrap_or_else(|| "unknown".to_string());
-            trace_dump_lines.push(format!("Ocular Hot Trace Dump"));
+            trace_dump_lines.push("Ocular Hot Trace Dump".to_string());
             trace_dump_lines.push(format!(
                 "Active hot code: 0x{:x} -> {} hits: {}",
                 c_ptr, code_info, code_hits
             ));
         } else {
-            trace_dump_lines.push(format!("Ocular Hot Trace Dump"));
+            trace_dump_lines.push("Ocular Hot Trace Dump".to_string());
         }
 
         trace_dump_lines.push(format!("Length: {} uOps", top_trace.len()));
         trace_dump_lines.push(format!("Hits:   {}", stats.hits));
-        trace_dump_lines.push(format!("------------------------------------------------"));
+        trace_dump_lines.push("------------------------------------------------".to_string());
 
         let mut offset_to_label: HashMap<i32, String> = HashMap::new();
         let mut label_counter = 1;
 
         // Pre-compute jump labels for the UI
-        if let Some(&c_ptr) = selected_code.as_ref() {
+        if let Some(c_ptr) = selected_code {
             if let Some(meta) = code_registry.get(&c_ptr) {
                 for &offset in &meta.valid_offsets {
                     if let Some(inst) = meta.base_opcodes.get(&offset) {
@@ -580,19 +579,17 @@ pub fn telemetry_worker() {
 
                             if let Ok(instructions) = dis_result {
                                 if let Ok(iter) = instructions.try_iter() {
-                                    for inst in iter {
-                                        if let Ok(inst) = inst {
-                                            let offset = inst
-                                                .getattr("offset")
-                                                .ok()
-                                                .and_then(|o| o.extract::<i32>().ok());
-                                            let opname = inst
-                                                .getattr("opname")
-                                                .ok()
-                                                .and_then(|o| o.extract::<String>().ok());
-                                            if let (Some(off), Some(name)) = (offset, opname) {
-                                                map.insert(off, name);
-                                            }
+                                    for inst in iter.flatten() {
+                                        let offset = inst
+                                            .getattr("offset")
+                                            .ok()
+                                            .and_then(|o| o.extract::<i32>().ok());
+                                        let opname = inst
+                                            .getattr("opname")
+                                            .ok()
+                                            .and_then(|o| o.extract::<String>().ok());
+                                        if let (Some(off), Some(name)) = (offset, opname) {
+                                            map.insert(off, name);
                                         }
                                     }
                                 }
@@ -652,24 +649,31 @@ pub fn telemetry_worker() {
                 };
 
                 // Transform "to 18" -> "to L2" for UI matching
-                let argrepr_raw = if let Some(repr) = arg_repr {
-                    if repr.starts_with("to ") {
-                        if let Ok(target_offset) = repr[3..].parse::<i32>() {
+                let (argrepr_raw, argrepr_str) = if let Some(repr) = arg_repr {
+                    if let Some(stripped) = repr.strip_prefix("to ") {
+                        if let Ok(target_offset) = stripped.parse::<i32>() {
                             if let Some(lbl) = offset_to_label.get(&target_offset) {
-                                format!("(to {})", lbl)
+                                let r = format!("(to {})", lbl);
+                                let d = r.dimmed().to_string();
+                                (r, d)
                             } else {
-                                format!("({})", repr)
+                                let r = format!("({})", repr);
+                                let d = r.dimmed().to_string();
+                                (r, d)
                             }
                         } else {
-                            format!("({})", repr)
+                            let r = format!("({})", repr);
+                            let d = r.dimmed().to_string();
+                            (r, d)
                         }
                     } else {
-                        format!("({})", repr)
+                        let r = format!("({})", repr);
+                        let d = r.dimmed().to_string();
+                        (r, d)
                     }
                 } else {
-                    "".to_string()
+                    ("".to_string(), "".to_string())
                 };
-                let argrepr_str = argrepr_raw.dimmed().to_string();
 
                 let cycle_color = if avg_cycles > 50 {
                     "red"

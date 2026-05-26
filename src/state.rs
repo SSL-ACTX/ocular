@@ -20,18 +20,10 @@ pub static DEINSTRUMENT_THRESHOLD: AtomicU32 = AtomicU32::new(500);
 
 pub static IS_PERFETTO_ENABLED: AtomicBool = AtomicBool::new(false);
 
+#[derive(Default)]
 pub struct PatternSet {
     pub include: Vec<String>,
     pub exclude: Vec<String>,
-}
-
-impl Default for PatternSet {
-    fn default() -> Self {
-        Self {
-            include: Vec::new(),
-            exclude: Vec::new(),
-        }
-    }
 }
 
 pub static FILTER_PATTERNS: OnceLock<RwLock<PatternSet>> = OnceLock::new();
@@ -96,7 +88,7 @@ pub fn clear_include_patterns() {
 pub fn with_pattern_set<R>(f: impl FnOnce(&PatternSet) -> R) -> Option<R> {
     if let Some(rw) = FILTER_PATTERNS.get() {
         if let Ok(guard) = rw.read() {
-            return Some(f(&*guard));
+            return Some(f(&guard));
         }
     }
     None
@@ -177,9 +169,8 @@ pub fn init_tsc_calibration() {
     });
 }
 
-pub fn get_ts() -> u64 {
+pub fn get_ts_from_tsc(current_tsc: u64) -> u64 {
     if let (Some(&start_tsc), Some(&freq)) = (START_TSC.get(), TSC_FREQ.get()) {
-        let current_tsc = read_tsc();
         if current_tsc > start_tsc {
             ((current_tsc - start_tsc) as f64 / freq) as u64
         } else {
