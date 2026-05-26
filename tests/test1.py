@@ -2,6 +2,7 @@
 import ocular
 import time
 
+
 def primes_sieve(limit):
     is_prime = [True] * (limit + 1)
     p = 2

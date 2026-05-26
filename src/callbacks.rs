@@ -1,11 +1,12 @@
 // callbacks.rs
 use crate::model::TraceEvent;
 use crate::state::{
-    get_ts, init_tsc_calibration, is_perfetto_enabled, set_perfetto_enabled,
-    set_exclude_patterns, set_include_patterns, clear_exclude_patterns, clear_include_patterns,
+    clear_exclude_patterns, clear_include_patterns, get_ts, init_tsc_calibration,
+    is_perfetto_enabled, set_exclude_patterns, set_include_patterns, set_perfetto_enabled,
     DEINSTRUMENT_THRESHOLD, EVENT_QUEUE, FREE_QUEUE, IS_PRECISE, IS_RUNNING, WORKER_THREAD,
 };
 use crate::telemetry::telemetry_worker;
+use colored::Colorize;
 use crossbeam_queue::ArrayQueue;
 use pyo3::prelude::*;
 use pyo3::types::{PyAny, PyCode};
@@ -78,21 +79,22 @@ impl CodeFilter {
 }
 
 fn resolve_code_filter(code_ptr: usize, filename: &str, func_name: &str) -> bool {
-    let (include_ok, exclude_blocked) = if let Some(result) = crate::state::with_pattern_set(|pattern_set| {
-        let include_ok = pattern_set.include.is_empty()
-            || pattern_set
-                .include
-                .iter()
-                .any(|pat| filename.contains(pat) || func_name.contains(pat));
+    let (include_ok, exclude_blocked) = if let Some(result) =
+        crate::state::with_pattern_set(|pattern_set| {
+            let include_ok = pattern_set.include.is_empty()
+                || pattern_set
+                    .include
+                    .iter()
+                    .any(|pat| filename.contains(pat) || func_name.contains(pat));
 
-        let exclude_blocked = !pattern_set.exclude.is_empty()
-            && pattern_set
-                .exclude
-                .iter()
-                .any(|pat| filename.contains(pat) || func_name.contains(pat));
+            let exclude_blocked = !pattern_set.exclude.is_empty()
+                && pattern_set
+                    .exclude
+                    .iter()
+                    .any(|pat| filename.contains(pat) || func_name.contains(pat));
 
-        (include_ok, exclude_blocked)
-    }) {
+            (include_ok, exclude_blocked)
+        }) {
         result
     } else {
         (true, false)
@@ -351,12 +353,22 @@ pub fn start_tracing(
     set_include_patterns(include_only.unwrap_or_default());
 
     let mode_label = if is_precise { "precise" } else { "adaptive" };
-    println!("[Ocular] ------------------------------------------------");
-    println!("[Ocular] Starting Ocular tracing");
-    println!("[Ocular] mode = {}", mode_label);
-    println!("[Ocular] perfetto = {}", perfetto);
-    println!("[Ocular] deinstrument_threshold = {}", deinstrument_threshold);
-    println!("[Ocular] ------------------------------------------------");
+    println!(
+        " {} Starting {} tracing (mode: {})",
+        "🚀".bold(),
+        "Ocular".bright_cyan().bold(),
+        mode_label.yellow()
+    );
+    println!(
+        " {} deinstrument_threshold = {}",
+        "  ├─".dimmed(),
+        deinstrument_threshold.to_string().cyan()
+    );
+    println!(
+        " {} perfetto = {}",
+        "  └─".dimmed(),
+        perfetto.to_string().magenta()
+    );
 
     if !IS_RUNNING.swap(true, Ordering::Relaxed) {
         let handle = thread::spawn(telemetry_worker);

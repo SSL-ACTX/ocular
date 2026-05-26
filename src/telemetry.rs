@@ -1,6 +1,10 @@
 // telemetry.rs
 use crate::model::{CodeMeta, PerfettoEvent, TraceEvent, TraceStats};
-use crate::state::{EVENT_QUEUE, FREE_QUEUE, IS_PRECISE, IS_RUNNING, DEINSTRUMENT_THRESHOLD, is_perfetto_enabled, get_exclude_patterns, get_include_patterns};
+use crate::state::{
+    get_exclude_patterns, get_include_patterns, is_perfetto_enabled, DEINSTRUMENT_THRESHOLD,
+    EVENT_QUEUE, FREE_QUEUE, IS_PRECISE, IS_RUNNING,
+};
+use colored::Colorize;
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
 
@@ -141,7 +145,6 @@ pub fn telemetry_worker() {
                             }
                         }
 
-
                         call_stack.push((code_ptr, lasti, tsc));
 
                         if is_perfetto_enabled() {
@@ -257,10 +260,7 @@ pub fn telemetry_worker() {
                                             "Hardware Cycles".to_string(),
                                             total_trace_cycles.to_string(),
                                         );
-                                        args.insert(
-                                            "code_ptr".to_string(),
-                                            code_ptr.to_string(),
-                                        );
+                                        args.insert("code_ptr".to_string(), code_ptr.to_string());
 
                                         perfetto_events.push(PerfettoEvent {
                                             name: format!("{} (Loop)", name),
@@ -335,8 +335,9 @@ pub fn telemetry_worker() {
     }
 
     println!(
-        "[Ocular] Telemetry worker gracefully exited. Processed {} events.",
-        processed_events
+        " {} Telemetry worker gracefully exited. Processed {} events.",
+        "ℹ".blue().bold(),
+        processed_events.to_string().cyan()
     );
 
     if is_perfetto_enabled() {
@@ -345,14 +346,19 @@ pub fn telemetry_worker() {
             if let Ok(file) = File::create("ocular_trace.json") {
                 let writer = BufWriter::new(file);
                 if serde_json::to_writer(writer, &perfetto_events).is_ok() {
-                    println!("[Ocular] 🗄️ Perfetto timeline exported to 'ocular_trace.json'");
+                    println!(
+                        " {} {} timeline exported to '{}'",
+                        "✔".green().bold(),
+                        "Perfetto".magenta(),
+                        "ocular_trace.json".cyan()
+                    );
                 }
             }
         }
 
         #[cfg(not(feature = "perfetto"))]
         {
-            println!("[Ocular] Perfetto tracing enabled at runtime, but crate built without perfetto feature; no JSON export.");
+            println!(" {} Perfetto tracing enabled at runtime, but crate built without {} feature; no JSON export.", "⚠".yellow().bold(), "perfetto".red());
         }
     }
 
@@ -366,19 +372,46 @@ pub fn telemetry_worker() {
     let exclude_patterns = get_exclude_patterns();
     let include_patterns = get_include_patterns();
 
-    println!("[Ocular] =================================================");
-    println!("[Ocular] 🧭 Ocular Telemetry UI");
-    println!("[Ocular] mode                 = {}", mode_label);
-    println!("[Ocular] perfetto             = {}", perfetto_active);
-    println!("[Ocular] deinstrument_threshold = {}", deinstrument_threshold);
-    if !exclude_patterns.is_empty() {
-        println!("[Ocular] exclude patterns      = {:?}", exclude_patterns);
+    println!(
+        "\n  {} {}",
+        "🧭".bold(),
+        "Ocular Telemetry UI".bold().white()
+    );
+    println!("  {}", "━".repeat(60).truecolor(100, 100, 100));
+
+    let threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+
+    println!(
+        "  {:<12} {:<20} {:<12} {:<20}",
+        "Mode:".dimmed(),
+        mode_label.cyan(),
+        "Perfetto:".dimmed(),
+        if perfetto_active {
+            "enabled".green()
+        } else {
+            "disabled".red()
+        }
+    );
+    println!(
+        "  {:<12} {:<20} {:<12} {:<20}",
+        "Threshold:".dimmed(),
+        deinstrument_threshold.to_string().yellow(),
+        "Threads:".dimmed(),
+        threads.to_string().blue()
+    );
+
+    if !exclude_patterns.is_empty() || !include_patterns.is_empty() {
+        println!("  {}", "─".repeat(60).truecolor(60, 60, 60));
+        if !exclude_patterns.is_empty() {
+            println!("  {:<12} {:?}", "Exclude:".dimmed(), exclude_patterns);
+        }
+        if !include_patterns.is_empty() {
+            println!("  {:<12} {:?}", "Include:".dimmed(), include_patterns);
+        }
     }
-    if !include_patterns.is_empty() {
-        println!("[Ocular] include_only patterns = {:?}", include_patterns);
-    }
-    println!("[Ocular] active threads       = {:?}", thread::available_parallelism().ok());
-    println!("[Ocular] =================================================");
+    println!("  {}\n", "━".repeat(60).truecolor(100, 100, 100));
 
     if let Some((top_trace, stats)) = hot_traces.into_iter().max_by_key(|entry| entry.1.hits) {
         let user_codes: Vec<_> = code_hot_hits
@@ -413,27 +446,55 @@ pub fn telemetry_worker() {
                 .get(&c_ptr)
                 .map(|m| m.name.as_str())
                 .unwrap_or("unknown");
-            println!("[Ocular] Preferred hot code: 0x{:x} ({})", c_ptr, func_name);
+            println!(
+                "  {} {} {}",
+                "🎯".bold(),
+                "Top Hot Trace:".bold(),
+                func_name.bright_green()
+            );
+            println!("  {:<12} 0x{:x}", "Address:".dimmed(), c_ptr);
         }
-        println!("[Ocular] ------------------------------------------------");
-        println!("[Ocular] 🎯 Top Hot Trace Detected:");
-        println!("[Ocular] Hot trace length : {} uOps", top_trace.len());
 
         if let Some((&c_ptr, &hits)) = code_hot_hits.iter().max_by_key(|entry| entry.1) {
-            let func_name = code_registry
+            let _func_name = code_registry
                 .get(&c_ptr)
                 .map(|m| m.name.as_str())
                 .unwrap_or("unknown");
             println!(
-                "[Ocular] Active hot code: 0x{:x} ({}) hits: {}",
-                c_ptr, func_name, hits
+                "  {:<12} {} hits",
+                "Intensity:".dimmed(),
+                hits.to_string().yellow()
             );
         }
 
-        println!("[Ocular] Hits:   {}", stats.hits);
-        println!("[Ocular] Trace Disassembly with Hardware CPU Cycles (Base -> Specialized):");
-        println!("[Ocular]   #   code_ptr          line lbl instruction                             arg  repr           cycles");
-        println!("[Ocular] ------------------------------------------------");
+        println!(
+            "  {:<12} {} uOps",
+            "Length:".dimmed(),
+            top_trace.len().to_string().blue()
+        );
+        println!(
+            "  {:<12} {}",
+            "Hits:".dimmed(),
+            stats.hits.to_string().bright_yellow()
+        );
+        println!("\n  {}", "Trace Disassembly".bold().underline());
+
+        let table_header = format!(
+            "  {:>3}  {:<18} {:>4} {:>4}  {:<40} {:<4} {:<15} {:<15}",
+            "#".dimmed(),
+            "Address".dimmed(),
+            "Line".dimmed(),
+            "Lbl".dimmed(),
+            "Instruction".dimmed(),
+            "Arg".dimmed(),
+            "Repr".dimmed(),
+            "Latency".dimmed()
+        );
+        println!("{}", table_header);
+        println!(
+            "  {}",
+            "─".repeat(table_header.len() - 2).truecolor(80, 80, 80)
+        );
 
         let mut trace_dump_lines = Vec::new();
         let is_precise = IS_PRECISE.load(std::sync::atomic::Ordering::Relaxed);
@@ -548,37 +609,50 @@ pub fn telemetry_worker() {
                 }
 
                 let avg_cycles = stats.cycles[idx] / stats.hits;
-                let transition = if opcode_base == opcode_quickened {
-                    opcode_base
+                let is_specialized = opcode_base != opcode_quickened;
+
+                let transition_display = if is_specialized {
+                    format!(
+                        "{} {} {}",
+                        opcode_base.dimmed(),
+                        "→".truecolor(100, 100, 100),
+                        opcode_quickened.bright_white().bold()
+                    )
                 } else {
+                    opcode_base.white().to_string()
+                };
+
+                let transition_plain = if is_specialized {
                     format!("{} -> {}", opcode_base, opcode_quickened)
+                } else {
+                    opcode_base.to_string()
                 };
 
                 let line_prefix = if let Some(line) = starts_line {
                     if line != last_printed_line {
                         last_printed_line = line;
-                        format!("{:>3}", line)
+                        format!("{:>3}", line).yellow().to_string()
                     } else {
-                        "   ".to_string()
+                        "   ".normal().to_string()
                     }
                 } else {
-                    "   ".to_string()
+                    "   ".normal().to_string()
                 };
 
                 let label_prefix = if let Some(label) = offset_to_label.get(&lasti) {
-                    format!("{:>3}:", label)
+                    format!("{:>3}:", label).magenta().to_string()
                 } else {
-                    "    ".to_string()
+                    "    ".normal().to_string()
                 };
 
                 let arg_str = if let Some(arg) = arg_val {
-                    format!("{:<3}", arg)
+                    format!("{:<3}", arg).cyan().to_string()
                 } else {
-                    "   ".to_string()
+                    "   ".normal().to_string()
                 };
 
                 // Transform "to 18" -> "to L2" for UI matching
-                let argrepr_str = if let Some(repr) = arg_repr {
+                let argrepr_raw = if let Some(repr) = arg_repr {
                     if repr.starts_with("to ") {
                         if let Ok(target_offset) = repr[3..].parse::<i32>() {
                             if let Some(lbl) = offset_to_label.get(&target_offset) {
@@ -595,33 +669,54 @@ pub fn telemetry_worker() {
                 } else {
                     "".to_string()
                 };
+                let argrepr_str = argrepr_raw.dimmed().to_string();
 
-                let opcode_line = format!(
-                    "{:>3} 0x{:016x}  {} {}  {:<40} {:<4} {:<15}",
-                    idx,
-                    c_ptr,
-                    line_prefix,
-                    label_prefix,
-                    transition,
-                    arg_str,
-                    argrepr_str
-                );
-
-                let line = if !is_precise {
-                    format!(
-                        "[Ocular] {} | ~{} cycles (avg block latency)",
-                        opcode_line, avg_cycles
-                    )
+                let cycle_color = if avg_cycles > 50 {
+                    "red"
+                } else if avg_cycles > 10 {
+                    "yellow"
                 } else {
-                    format!("[Ocular] {} | ~{} cycles", opcode_line, avg_cycles)
+                    "green"
                 };
 
-                println!("{}", line);
-                trace_dump_lines.push(line);
+                let latency_display = if !is_precise {
+                    format!("~{} cycles (avg block latency)", avg_cycles)
+                        .color(cycle_color)
+                        .to_string()
+                } else {
+                    format!("~{} cycles", avg_cycles)
+                        .color(cycle_color)
+                        .to_string()
+                };
+
+                println!(
+                    "  {:>3}  {:<18}  {} {}  {:<50} {:<4} {:<15} {}",
+                    idx.to_string().dimmed(),
+                    format!("0x{:x}", c_ptr).truecolor(100, 100, 100),
+                    line_prefix,
+                    label_prefix,
+                    transition_display,
+                    arg_str,
+                    argrepr_str,
+                    latency_display
+                );
+
+                let plain_line = format!(
+                    "{:>3} 0x{:016x}  {:>3} {:>4}  {:<40} {:<4} {:<15} | ~{} cycles",
+                    idx,
+                    c_ptr,
+                    starts_line.unwrap_or(-1),
+                    offset_to_label.get(&lasti).cloned().unwrap_or_default(),
+                    transition_plain,
+                    arg_val.unwrap_or(-1),
+                    argrepr_raw,
+                    avg_cycles
+                );
+                trace_dump_lines.push(plain_line);
             }
         });
 
-        println!("[Ocular] ------------------------------------------------");
+        println!("  {}", "━".repeat(60).truecolor(100, 100, 100));
 
         if HOT_TRACE_EXPORT {
             if let Ok(file) = File::create("ocular_hot_trace.txt") {
@@ -629,10 +724,14 @@ pub fn telemetry_worker() {
                 for line in trace_dump_lines {
                     let _ = writeln!(writer, "{}", line);
                 }
-                println!("[Ocular] 📄 Hot trace disassembly exported to 'ocular_hot_trace.txt'");
+                println!(
+                    "  {} Hot trace disassembly exported to '{}'",
+                    "📄".bold(),
+                    "ocular_hot_trace.txt".cyan()
+                );
             }
         }
     } else {
-        println!("[Ocular] No hot traces (loops) detected.");
+        println!("  {} No hot traces (loops) detected.", "ℹ".blue().bold());
     }
 }
